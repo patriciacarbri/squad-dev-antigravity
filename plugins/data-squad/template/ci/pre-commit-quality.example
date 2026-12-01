@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# pre-commit-quality — gate BLOQUEANTE de qualidade local (opt-in).
+#
+# Instalação:
+#   cp ${PLUGIN_ROOT}/template/ci/pre-commit-quality.example .githooks/pre-commit-quality
+#   chmod +x .githooks/pre-commit-quality
+#   # encadear no .githooks/pre-commit existente (ou: git config core.hooksPath .githooks)
+#
+# Roda format:check + lint + typecheck no repositório INTEIRO antes de todo commit.
+# Elimina o padrão "push -> CI vermelho em gate determinístico -> fix -> push"
+# (LESSONS_LEARNED Concilia §16/§20: 3+ ciclos de CI por erro 100% reproduzível local).
+#
+# Bypass consciente (emergência, nunca rotina): git commit --no-verify
+#
+# Ajuste os comandos à stack do projeto. Exemplos:
+#   Node/pnpm:  pnpm format:check / pnpm lint / pnpm typecheck
+#   Python:     ruff format --check . / ruff check . / mypy .
+#               (com uv.lock: prefixo `uv run --locked` — ferramentas vivem no .venv, nao no PATH)
+#   Go:         gofmt -l . / golangci-lint run / go vet ./...
+
+set -euo pipefail
+
+run_gate() {
+  local name="$1"; shift
+  echo "[pre-commit-quality] ${name}..."
+  if ! "$@"; then
+    echo ""
+    echo "[pre-commit-quality] FALHOU: ${name}"
+    echo "Corrija localmente antes de commitar. CI confirma qualidade, não a descobre."
+    echo "Bypass consciente (emergência): git commit --no-verify"
+    exit 1
+  fi
+}
+
+# --- PRE-CHECK DE AMBIENTE ---
+# Gate que falha por ambiente errado nao mede qualidade — vira obstaculo, e obstaculo
+# ensina o habito do --no-verify. Observado nos 3 projetos da squad no mesmo dia: Node
+# fora do range de engines, node_modules incompleto, Prisma client velho.
+#
+# Roda DEPOIS do cd para a raiz do repo (senao le o package.json do diretorio de onde o
+# hook foi chamado) e RESPEITA O OPERADOR do range: a 1a versao comparava o major por
+# IGUALDADE, entao `">=22"` com Node 26 abortava TODO push dizendo "pede major 22" —
+# oferecendo `--no-verify` como saida. O pre-check contra o habito do --no-verify virou
+# a causa dele (AM-46/AM-47, trokey PR #96).
+cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" || exit 1
+
+ambiente_ok=1
+aviso_ambiente() { echo "[ambiente] $1"; ambiente_ok=0; }
+
+if [ -f package.json ] && command -v node >/dev/null 2>&1; then
+  node_range=$(sed -n 's/.*"node"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json | head -1)
+  cur_major=$(node -v | sed 's/^v\([0-9]*\).*/\1/')
+  if [ -n "${node_range}" ] && [ -n "${cur_major}" ]; then
+    problema=""
+    # Avalia cada constraint do range no MAJOR. Precisao de major basta para o proposito
+    # (pegar incompatibilidade grosseira) e evita depender de semver instalado.
+    for c in ${node_range}; do
+      num=$(printf '%s' "${c}" | sed 's/[^0-9]*\([0-9]\{1,\}\).*/\1/')
+      [ -z "${num}" ] && continue
+      op=$(printf '%s' "${c}" | sed 's/[0-9].*//')
+      case "${op}" in
+        ">="|">")   [ "${cur_major}" -lt "${num}" ] && problema="abaixo do minimo ${num}" ;;
+        "<")        [ "${cur_major}" -ge "${num}" ] && problema="precisa ser menor que ${num}" ;;
+        "<=")       [ "${cur_major}" -gt "${num}" ] && problema="precisa ser ${num} ou menor" ;;
+        ""|"="|"v"|"^"|"~") [ "${cur_major}" -ne "${num}" ] && problema="pede o major ${num}" ;;
+      esac
+    done
+    if [ -n "${problema}" ]; then
+      aviso_ambiente "Node em uso v${cur_major} nao satisfaz engines.node '${node_range}' (${problema}). O package manager recusa rodar os scripts — use \`nvm use\` (ou fnm/volta) na versao certa."
+    fi
+  fi
+  [ -d node_modules ] || aviso_ambiente "node_modules ausente — rode \`pnpm install\` (ou npm/yarn) antes."
+fi
+
+# Python com uv: as ferramentas rodam pelo uv; sem ele no PATH, todo gate falharia por ambiente (TS-03).
+if [ -f uv.lock ] && ! command -v uv >/dev/null 2>&1; then
+  aviso_ambiente "projeto usa uv (uv.lock), mas o uv nao esta no PATH — instale com o instalador oficial ou ajuste o PATH (~/.local/bin)."
+fi
+
+if [ "${ambiente_ok}" -ne 1 ]; then
+  echo ""
+  echo "[pre-commit-quality] ABORTADO NO PRE-CHECK — ambiente, nao qualidade."
+  echo "Corrija o ambiente acima e rode de novo; NAO use --no-verify para contornar"
+  echo "(se o pre-check errou, o bug e dele — conserte o pre-check, nao pule o gate)."
+  exit 1
+fi
+
+# --- CONFIGURAR PARA A STACK DO PROJETO ---
+if [ -f package.json ]; then
+  PKG="npm run"
+  command -v pnpm >/dev/null 2>&1 && PKG="pnpm"
+  run_gate "format:check" ${PKG} format:check
+  run_gate "lint"         ${PKG} lint
+  run_gate "typecheck"    ${PKG} typecheck
+elif [ -f pyproject.toml ]; then
+  # Com uv.lock, chamar pelo ambiente travado do projeto, nao pelo PATH do shell (TS-03).
+  RUN=""
+  [ -f uv.lock ] && RUN="uv run --locked"
+  run_gate "format:check" ${RUN} ruff format --check .
+  run_gate "lint"         ${RUN} ruff check .
+  if ${RUN} mypy --version >/dev/null 2>&1; then
+    run_gate "typecheck" ${RUN} mypy .
+  fi
+else
+  echo "[pre-commit-quality] Stack não detectada — configure os comandos neste hook."
+  exit 1
+fi
+
+# Marcador pro push-gate do plugin: registra a árvore validada.
+# Após o commit, HEAD^{tree} == esta árvore -> push liberado.
+GIT_DIR=$(git rev-parse --git-dir 2>/dev/null || echo .git)
+TREE=$(git write-tree 2>/dev/null || git rev-parse "HEAD^{tree}" 2>/dev/null || true)
+[ -n "$TREE" ] && echo "$TREE" > "$GIT_DIR/squad-gate-ok"
+
+echo "[pre-commit-quality] OK — gate determinístico verde."

@@ -1,0 +1,17 @@
+{
+  "name": "data-squad",
+  "version": "0.5.0",
+  "description": "AI Software Squad para Antigravity — 13 subagents nativos (engineers, QA, reviewers, avaliador de IA/ML, advisor) + 5 papéis main-thread (TL, PO, Architect, PD, SE), 16 skills de governança (init, resume/handoff, audit, design, deploy-preflight, threat-model, PRD, incident, formulação de ML, IA responsável), hooks cross-platform em Python de memória viva e templates (self-review, stack-conventions, ADRs, LESSONS_LEARNED). Compatível com memória compartilhada do Claude Code.",
+  "author": {
+    "name": "Patricia Carbri"
+  },
+  "keywords": [
+    "squad",
+    "governance",
+    "agents",
+    "tdd",
+    "handoff",
+    "multi-user",
+    "antigravity"
+  ]
+}
